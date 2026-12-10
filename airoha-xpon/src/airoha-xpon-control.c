@@ -182,7 +182,9 @@ static ssize_t omci_msk_store(struct device *dev, struct device_attribute *attr,
 	mutex_lock(&xpon->state_lock);
 	if (!xpon->active_mode_valid ||
 	    airoha_xpon_mode_is_epon(xpon->active_mode) ||
+	    xpon->active_mode == AIROHA_XPON_MODE_GPON ||
 	    xpon->onu_state != AIROHA_XGPON_O5) {
+		/* GPON has no OMCI MSK/Class-332 key hierarchy. */
 		ret = -ENOLINK;
 		goto out_state;
 	}

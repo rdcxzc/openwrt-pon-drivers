@@ -6,6 +6,7 @@
 #include <linux/iopoll.h>
 #include <linux/workqueue.h>
 
+#include "airoha-xpon-gpon.h"
 #include "airoha-xpon-private.h"
 #include "airoha-xpon-omci.h"
 #include "airoha-xpon-xgpon.h"
@@ -139,6 +140,11 @@ out_restore:
 void airoha_xpon_set_onu_state(struct airoha_xpon *xpon,
                                enum airoha_xgpon_onu_state state)
 {
+	if (xpon->active_mode_valid && xpon->active_mode == AIROHA_XPON_MODE_GPON) {
+		airoha_xpon_gpon_set_onu_state(xpon, state);
+		return;
+	}
+
 	/* ACTIVATION_ST commits the ONU-ID, EqD, and T-CONT settings together. */
 	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_ACTIVATION_ST,
 	                         AIROHA_XGPON_ACTIVATION_STATE_MASK,
@@ -158,6 +164,23 @@ void airoha_xpon_update_omci_link(struct airoha_xpon *xpon)
 	if (!xpon->active_mode_valid || !mode ||
 	    mode->control_protocol != AIROHA_XPON_CONTROL_OMCI || !xpon->omci)
 		return;
+
+	if (xpon->active_mode == AIROHA_XPON_MODE_GPON) {
+		/*
+		 * GPON carries OMCI on the GEM port learned from
+		 * Configure_Port-ID; there is no PIK/OIK key selector.
+		 */
+		ready = xpon->onu_state == AIROHA_GPON_O5 &&
+		        xpon->gpon.omci_gem_valid &&
+		        xpon->onu_id != AIROHA_GPON_BROADCAST_ID &&
+		        READ_ONCE(xpon->tx_armed);
+		airoha_xpon_omci_set_link(
+			xpon->omci, ready,
+			ready ? xpon->gpon.omci_gem_id :
+				AIROHA_GPON_BROADCAST_ID,
+			0);
+		return;
+	}
 
 	ready = xpon->onu_state == AIROHA_XGPON_O5 &&
 	        xpon->onu_id != AIROHA_XGPON_BROADCAST_ID &&

@@ -11,7 +11,7 @@
 static char *serial_number;
 module_param(serial_number, charp, 0400);
 MODULE_PARM_DESC(serial_number,
-                 "XG-PON ONU serial number, exactly 16 hex digits");
+                 "GPON/XG-PON ONU serial number, exactly 16 hex digits");
 
 static char *registration_id;
 module_param(registration_id, charp, 0400);

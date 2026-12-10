@@ -20,7 +20,7 @@ Work in progress. APIs may change substantially.
 
 | Mode / 模式 | Status / 状态 |
 | --- | --- |
-| GPON | ❌ |
+| GPON | 🧪 |
 | XG-PON | ✅️ |
 | XGS-PON | ❓ |
 | EPON 1G/1G | ❌ |
@@ -28,5 +28,15 @@ Work in progress. APIs may change substantially.
 | 10G-EPON 10G/10G | ❓ |
 
 - ✅ tested / 已测试
+- 🧪 implemented, awaiting hardware validation / 已实现，待硬件验证
 - ❓ untested / 未测试
 - ❌ not yet implemented due to the lack of compatible devices / 我没有找到兼容设备，暂未实现
+
+GPON uses the separate `gpon` MAC register window. Activation, PLOAM,
+T-CONT/GEM tables and AES key switching follow the AN7581 vendor register
+layout recovered from the stock `xpon.ko`; EN7572 and compatible optical
+frontends already advertise GPON mode.
+
+GPON 使用独立的 `gpon` MAC 寄存器窗口。激活、PLOAM、T-CONT/GEM 表以及
+AES 密钥切换均按照从原厂 `xpon.ko` 恢复出的 AN7581 寄存器布局实现；
+EN7572 等光前端已经声明支持 GPON 模式。

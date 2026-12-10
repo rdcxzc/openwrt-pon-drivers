@@ -6,12 +6,18 @@
 #include <linux/random.h>
 #include <linux/unaligned.h>
 
+#include "airoha-xpon-gpon.h"
 #include "airoha-xpon-omci.h"
 #include "airoha-xpon-private.h"
 
 void airoha_xpon_disarm_upstream(struct airoha_xpon *xpon, const char *reason)
 {
 	int ret;
+
+	if (xpon->active_mode_valid && xpon->active_mode == AIROHA_XPON_MODE_GPON) {
+		airoha_xpon_gpon_disarm_upstream(xpon, reason);
+		return;
+	}
 
 	/* The external burst gate covers software PLOAMu and MAC O2/O4 replies. */
 	WRITE_ONCE(xpon->tx_armed, false);
@@ -31,6 +37,9 @@ int airoha_xpon_try_arm_upstream(struct airoha_xpon *xpon)
 	u32 phy_status, sync;
 	u32 sync_state;
 	int ret;
+
+	if (xpon->active_mode_valid && xpon->active_mode == AIROHA_XPON_MODE_GPON)
+		return airoha_xpon_gpon_try_arm_upstream(xpon);
 
 	if (READ_ONCE(xpon->tx_armed))
 		return 0;
@@ -83,6 +92,11 @@ int airoha_xpon_try_arm_upstream(struct airoha_xpon *xpon)
 
 void airoha_xpon_clear_assignment(struct airoha_xpon *xpon)
 {
+	if (xpon->active_mode_valid && xpon->active_mode == AIROHA_XPON_MODE_GPON) {
+		airoha_xpon_gpon_clear_assignment(xpon);
+		return;
+	}
+
 	/* Withdraw OMCI, burst gate, data path, and ONU-ID in that order. */
 	airoha_xpon_omci_set_link(xpon->omci, false, AIROHA_XGPON_BROADCAST_ID,
 	                          0);
@@ -140,6 +154,10 @@ static int airoha_xpon_set_tcont(struct airoha_xpon *xpon, u8 index,
 {
 	u32 command;
 
+	if (xpon->active_mode_valid && xpon->active_mode == AIROHA_XPON_MODE_GPON)
+		return airoha_xpon_gpon_set_tcont(xpon, index, alloc_id,
+		                                  valid);
+
 	if (index >= 32 || alloc_id > 0x3fff)
 		return -EINVAL;
 
@@ -160,6 +178,10 @@ static int airoha_xpon_get_tcont(struct airoha_xpon *xpon, u8 index,
 {
 	u32 status;
 	int ret;
+
+	if (xpon->active_mode_valid && xpon->active_mode == AIROHA_XPON_MODE_GPON)
+		return airoha_xpon_gpon_get_tcont(xpon, index, alloc_id,
+		                                  valid);
 
 	if (index >= 32)
 		return -EINVAL;
@@ -184,11 +206,13 @@ static int airoha_xpon_get_tcont(struct airoha_xpon *xpon, u8 index,
 static int airoha_xpon_find_tcont(struct airoha_xpon *xpon, u16 alloc_id,
                                   u8 *index, u8 *first_free)
 {
-	unsigned int i;
+	bool gpon = xpon->active_mode_valid &&
+	            xpon->active_mode == AIROHA_XPON_MODE_GPON;
+	unsigned int i, limit = gpon ? 16 : 32;
 
 	if (first_free)
 		*first_free = 0xff;
-	for (i = 1; i < 32; i++) {
+	for (i = 1; i < limit; i++) {
 		u16 current_id;
 		bool valid;
 		int ret;
@@ -230,6 +254,13 @@ void airoha_xpon_clear_tconts(struct airoha_xpon *xpon)
 	unsigned int i;
 	int ret;
 
+	if (xpon->active_mode_valid && xpon->active_mode == AIROHA_XPON_MODE_GPON) {
+		mutex_lock(&xpon->ploam_lock);
+		airoha_xpon_gpon_clear_tconts(xpon);
+		mutex_unlock(&xpon->ploam_lock);
+		return;
+	}
+
 	/*
 	 * Deactivate releases every non-default Alloc-ID; MAC reset is not known
 	 * to clear this table.
@@ -261,6 +292,13 @@ static int airoha_xpon_set_gem(struct airoha_xpon *xpon, u16 gem_id, bool valid,
                                bool unicast)
 {
 	u32 command;
+
+	if (xpon->active_mode_valid && xpon->active_mode == AIROHA_XPON_MODE_GPON)
+		/*
+		 * The GPON table has no unicast/multicast selector; the encrypt
+		 * bit is driven by Encrypted_Port-ID and OMCI instead.
+		 */
+		return airoha_xpon_gpon_set_gem(xpon, gem_id, valid, false);
 
 	command = AIROHA_XGPON_GEM_CMD_WRITE |
 	          FIELD_PREP(AIROHA_XGPON_GEM_ID_MASK, gem_id);

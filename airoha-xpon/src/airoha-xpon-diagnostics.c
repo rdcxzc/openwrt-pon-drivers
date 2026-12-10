@@ -12,6 +12,7 @@
 #include <linux/uaccess.h>
 #include <net/netlink.h>
 
+#include "airoha-xpon-gpon.h"
 #include "airoha-xpon-private.h"
 #include "airoha-xpon-epon.h"
 
@@ -45,10 +46,14 @@ airoha_xgpon_onu_state_name(enum airoha_xgpon_onu_state state)
 		return "O1";
 	case AIROHA_XGPON_O2_3:
 		return "O2_3";
+	case AIROHA_GPON_O3:
+		return "O3";
 	case AIROHA_XGPON_O4:
 		return "O4";
 	case AIROHA_XGPON_O5:
 		return "O5";
+	case AIROHA_GPON_O6:
+		return "O6";
 	case AIROHA_XGPON_O7:
 		return "O7";
 	default:
@@ -492,6 +497,8 @@ static int pon_mac_debug_show(struct seq_file *m, void *unused)
 	epon = airoha_xpon_mode_is_epon(xpon->active_mode);
 	if (epon) {
 		airoha_xpon_epon_debug_mac(xpon, m);
+	} else if (xpon->active_mode == AIROHA_XPON_MODE_GPON) {
+		airoha_xpon_gpon_debug_mac(xpon, m);
 	} else {
 		seq_printf(m,
 		           "interrupt_status: 0x%08x\n"
@@ -522,7 +529,13 @@ static int pon_crypto_debug_show(struct seq_file *m, void *unused)
 	active = xpon->rx_active &&
 	         !airoha_xpon_mode_is_epon(xpon->active_mode);
 	seq_printf(m, "active: %d\n", active);
-	if (active)
+	if (active && xpon->active_mode == AIROHA_XPON_MODE_GPON)
+		seq_printf(m,
+		           "gpon_data_key_valid: %d\n"
+		           "gpon_data_key_active: %d\n",
+		           xpon->gpon.data_key_valid,
+		           xpon->gpon.key_active);
+	else if (active)
 		seq_printf(m,
 		           "default_ploam_ik_programmed: %d\n"
 		           "activation_keys_programmed: %d\n"
@@ -628,6 +641,34 @@ static int pon_registration_debug_show(struct seq_file *m, void *unused)
 				0,
 			jiffies_to_msecs(xpon->epon.last_registration_lifetime),
 			xpon->epon.last_register_status);
+	} else if ((xpon->active_mode_valid ?
+	                    xpon->active_mode :
+	                    xpon->configured_mode) == AIROHA_XPON_MODE_GPON) {
+		seq_printf(m,
+		           "onu_state: %s\n"
+		           "onu_id: %u\n"
+		           "serial_configured: %d\n"
+		           "omci_gem_valid: %d\n"
+		           "omci_gem_id: %u\n"
+		           "eqd: 0x%08x\n"
+		           "hardware_o3_o4_ploam: %d\n"
+		           "data_key_valid: %d\n"
+		           "data_key_active: %d\n"
+		           "ploamd_received: %u\n"
+		           "ploamu_sent: %u\n"
+		           "ploamd_rejected: %u\n"
+		           "assign_onu_id_count: %u\n"
+		           "deactivate_count: %u\n",
+		           airoha_xgpon_onu_state_name(xpon->onu_state),
+		           xpon->onu_id,
+		           xpon->identity.active_identity.serial_configured,
+		           xpon->gpon.omci_gem_valid, xpon->gpon.omci_gem_id,
+		           xpon->gpon.eqd, xpon->gpon.hw_auto_ploam,
+		           xpon->gpon.data_key_valid, xpon->gpon.key_active,
+		           xpon->gpon.ploamd_count, xpon->gpon.ploamu_count,
+		           xpon->gpon.ploamd_rejected,
+		           xpon->gpon.registration_count,
+		           xpon->gpon.deactivate_count);
 	} else {
 		seq_printf(m,
 		           "onu_state: %s\n"

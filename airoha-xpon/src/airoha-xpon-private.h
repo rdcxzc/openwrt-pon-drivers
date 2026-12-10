@@ -5,6 +5,7 @@
 #include <airoha-pon-frontend.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
+#include <linux/bitmap.h>
 #include <linux/io.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
@@ -203,6 +204,30 @@ struct airoha_xpon_identity_set {
 	struct airoha_xpon_identity active_identity;
 };
 
+/*
+ * GPON keeps the G.984 activation state in the MAC and uses a separate
+ * register window from XG-PON. The data-key exchange is independent of the
+ * XG-PON PIK/OIK/KEK hierarchy.
+ */
+struct airoha_xpon_gpon_state {
+	DECLARE_BITMAP(encrypted_gems, 4096);
+	u32 eqd;
+	u16 omci_gem_id;
+	u16 response_time;
+	u8 data_key[16];
+	unsigned long o6_since;
+	unsigned int ploamd_count;
+	unsigned int ploamu_count;
+	unsigned int ploamd_rejected;
+	unsigned int registration_count;
+	unsigned int deactivate_count;
+	bool omci_gem_valid;
+	bool data_key_valid;
+	bool key_active;
+	bool hw_auto_ploam;
+	bool sn_request_pending;
+};
+
 /* Crypto and PLOAM share PIK/OIK/KEK and data-key epoch state. */
 struct airoha_xpon_crypto_state {
 	struct crypto_sync_skcipher *aes;
@@ -257,6 +282,7 @@ struct airoha_xpon_data_path_state {
 struct airoha_xpon {
 	struct device *dev;
 	struct dentry *debug_dir;
+	void __iomem *gpon_base;
 	void __iomem *xgpon_base;
 	void __iomem *epon_base;
 	void __iomem *pon_phy_base;
@@ -271,6 +297,7 @@ struct airoha_xpon {
 	struct airoha_xpon_crypto_state crypto;
 	struct airoha_xpon_identity_set identity;
 	struct airoha_xpon_data_path_state data_path;
+	struct airoha_xpon_gpon_state gpon;
 	struct airoha_xpon_epon epon;
 	struct airoha_xpon_stats stats;
 	struct mutex state_lock;
