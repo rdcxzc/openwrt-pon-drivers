@@ -652,6 +652,8 @@ static int pon_registration_debug_show(struct seq_file *m, void *unused)
 		           "omci_gem_id: %u\n"
 		           "eqd: 0x%08x\n"
 		           "hardware_o3_o4_ploam: %d\n"
+		           "ploam_password_configured: %d\n"
+		           "extended_burst_valid: %d\n"
 		           "data_key_valid: %d\n"
 		           "data_key_active: %d\n"
 		           "ploamd_received: %u\n"
@@ -664,6 +666,8 @@ static int pon_registration_debug_show(struct seq_file *m, void *unused)
 		           xpon->identity.active_identity.serial_configured,
 		           xpon->gpon.omci_gem_valid, xpon->gpon.omci_gem_id,
 		           xpon->gpon.eqd, xpon->gpon.hw_auto_ploam,
+		           xpon->gpon.password_configured,
+		           xpon->gpon.ext_burst_valid,
 		           xpon->gpon.data_key_valid, xpon->gpon.key_active,
 		           xpon->gpon.ploamd_count, xpon->gpon.ploamu_count,
 		           xpon->gpon.ploamd_rejected,

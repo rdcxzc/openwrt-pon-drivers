@@ -206,13 +206,11 @@ static int airoha_xpon_get_tcont(struct airoha_xpon *xpon, u8 index,
 static int airoha_xpon_find_tcont(struct airoha_xpon *xpon, u16 alloc_id,
                                   u8 *index, u8 *first_free)
 {
-	bool gpon = xpon->active_mode_valid &&
-	            xpon->active_mode == AIROHA_XPON_MODE_GPON;
-	unsigned int i, limit = gpon ? 16 : 32;
+	unsigned int i;
 
 	if (first_free)
 		*first_free = 0xff;
-	for (i = 1; i < limit; i++) {
+	for (i = 1; i < 32; i++) {
 		u16 current_id;
 		bool valid;
 		int ret;

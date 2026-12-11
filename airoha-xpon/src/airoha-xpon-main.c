@@ -804,6 +804,18 @@ static void airoha_xpon_remove(struct platform_device *pdev)
 	airoha_xpon_controller_stop(xpon);
 }
 
+static void airoha_xpon_shutdown(struct platform_device *pdev)
+{
+	struct airoha_xpon *xpon = platform_get_drvdata(pdev);
+
+	/* Best-effort GPON dying gasp before the system powers off. */
+	if (xpon && READ_ONCE(xpon->active_mode_valid) &&
+	    READ_ONCE(xpon->active_mode) == AIROHA_XPON_MODE_GPON &&
+	    xpon->onu_state == AIROHA_GPON_O5 &&
+	    READ_ONCE(xpon->tx_armed))
+		airoha_xpon_gpon_send_dying_gasp(xpon);
+}
+
 static const struct of_device_id airoha_xpon_of_match[] = {
 	{ .compatible = "airoha,an7581-xpon-mac" },
 	/*
@@ -818,6 +830,7 @@ MODULE_DEVICE_TABLE(of, airoha_xpon_of_match);
 static struct platform_driver airoha_xpon_driver = {
 	.probe = airoha_xpon_probe,
 	.remove = airoha_xpon_remove,
+	.shutdown = airoha_xpon_shutdown,
 	.driver = {
 		.name = "airoha-xpon",
 		.of_match_table = airoha_xpon_of_match,

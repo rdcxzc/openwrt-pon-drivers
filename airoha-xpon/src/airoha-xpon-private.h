@@ -214,8 +214,13 @@ struct airoha_xpon_gpon_state {
 	u32 eqd;
 	u16 omci_gem_id;
 	u16 response_time;
+	u32 ber_interval_ms;
 	u8 data_key[16];
+	u8 password[10];
+	u8 o3_t3_preamble;
+	u8 o5_t3_preamble;
 	unsigned long o6_since;
+	unsigned long state_since;
 	unsigned int ploamd_count;
 	unsigned int ploamu_count;
 	unsigned int ploamd_rejected;
@@ -226,6 +231,8 @@ struct airoha_xpon_gpon_state {
 	bool key_active;
 	bool hw_auto_ploam;
 	bool sn_request_pending;
+	bool password_configured;
+	bool ext_burst_valid;
 };
 
 /* Crypto and PLOAM share PIK/OIK/KEK and data-key epoch state. */

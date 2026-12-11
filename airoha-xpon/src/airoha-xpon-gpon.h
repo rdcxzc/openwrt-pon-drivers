@@ -23,6 +23,7 @@ struct seq_file;
 
 #define AIROHA_GPON_PLOAM_WORDS 3
 #define AIROHA_GPON_PLOAM_BYTES (AIROHA_GPON_PLOAM_WORDS * 4)
+#define AIROHA_GPON_PASSWORD_LEN 10
 
 int airoha_xpon_gpon_prepare(struct airoha_xpon *xpon);
 int airoha_xpon_gpon_start_rx(struct airoha_xpon *xpon);
@@ -53,5 +54,6 @@ void airoha_xpon_gpon_clear_assignment(struct airoha_xpon *xpon);
 int airoha_xpon_gpon_try_arm_upstream(struct airoha_xpon *xpon);
 void airoha_xpon_gpon_disarm_upstream(struct airoha_xpon *xpon,
                                       const char *reason);
+void airoha_xpon_gpon_send_dying_gasp(struct airoha_xpon *xpon);
 
 #endif

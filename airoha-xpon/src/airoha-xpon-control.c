@@ -8,6 +8,7 @@
 #include <linux/string.h>
 #include <linux/sysfs.h>
 
+#include "airoha-xpon-gpon.h"
 #include "airoha-xpon-private.h"
 #include "airoha-xpon-epon.h"
 
@@ -199,6 +200,79 @@ out_state:
 }
 static DEVICE_ATTR_WO(omci_msk);
 
+static ssize_t ploam_password_show(struct device *dev,
+                                   struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon *xpon = dev_get_drvdata(dev);
+	ssize_t length;
+
+	mutex_lock(&xpon->ploam_lock);
+	if (!xpon->gpon.password_configured)
+		length = sysfs_emit(buf, "none\n");
+	else
+		length = sysfs_emit(buf, "%*phN\n",
+		                    AIROHA_GPON_PASSWORD_LEN,
+		                    xpon->gpon.password);
+	mutex_unlock(&xpon->ploam_lock);
+
+	return length;
+}
+
+static ssize_t ploam_password_store(struct device *dev,
+                                    struct device_attribute *attr,
+                                    const char *buf, size_t count)
+{
+	struct airoha_xpon *xpon = dev_get_drvdata(dev);
+	char value[AIROHA_GPON_PASSWORD_LEN * 2 + 1];
+	size_t len = airoha_xpon_trimmed_length(buf, count);
+	int ret = 0;
+
+	if (sysfs_streq(buf, "none") || sysfs_streq(buf, "default")) {
+		mutex_lock(&xpon->ploam_lock);
+		memset(xpon->gpon.password, 0,
+		       sizeof(xpon->gpon.password));
+		xpon->gpon.password_configured = false;
+		mutex_unlock(&xpon->ploam_lock);
+		return count;
+	}
+
+	if (!len || len > AIROHA_GPON_PASSWORD_LEN * 2)
+		return -EINVAL;
+
+	mutex_lock(&xpon->ploam_lock);
+	memset(xpon->gpon.password, 0, sizeof(xpon->gpon.password));
+	if (len == AIROHA_GPON_PASSWORD_LEN * 2) {
+		size_t i;
+
+		for (i = 0; i < len && isxdigit((unsigned char)buf[i]); i++)
+			;
+		if (i != len) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+		memcpy(value, buf, len);
+		value[len] = '\0';
+		if (hex2bin(xpon->gpon.password, value,
+		            AIROHA_GPON_PASSWORD_LEN)) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+	} else if (len <= AIROHA_GPON_PASSWORD_LEN) {
+		/* Accept up to ten raw ASCII password bytes. */
+		memcpy(xpon->gpon.password, buf, len);
+	} else {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	xpon->gpon.password_configured = true;
+
+out_unlock:
+	mutex_unlock(&xpon->ploam_lock);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(ploam_password);
+
 static ssize_t data_path_show(struct device *dev, struct device_attribute *attr,
                               char *buf)
 {
@@ -341,6 +415,7 @@ static struct attribute *airoha_xpon_attrs[] = {
 	&dev_attr_serial_number.attr,
 	&dev_attr_active_serial_number.attr,
 	&dev_attr_registration_id.attr,
+	&dev_attr_ploam_password.attr,
 	&dev_attr_omci_msk.attr,
 	&dev_attr_data_path.attr,
 	&dev_attr_service_ready.attr,

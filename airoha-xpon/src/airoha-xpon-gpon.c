@@ -16,6 +16,8 @@
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/limits.h>
+#include <linux/minmax.h>
+#include <linux/module.h>
 #include <linux/random.h>
 #include <linux/seq_file.h>
 #include <linux/string.h>
@@ -119,6 +121,28 @@
 #define AIROHA_GPON_FIFO_OVERRUN   BIT(31)
 #define AIROHA_GPON_FIFO_USED_MASK GENMASK(7, 0)
 
+/* O5 PLOAM filters: repeated broadcast messages must not restart O3/O4. */
+#define AIROHA_GPON_PLOAMD_FILTER_UPSTREAM_OVERHEAD BIT(0)
+#define AIROHA_GPON_PLOAMD_FILTER_EXT_BURST         BIT(8)
+
+/* Extended_Burst_Length control: byte0=O3/O4 T3, byte1=O5 T3. */
+#define AIROHA_GPON_TYPE3_EXT_BURST_EN BIT(24)
+#define AIROHA_GPON_TYPE3_O3_MASK      GENMASK(7, 0)
+#define AIROHA_GPON_TYPE3_O5_MASK      GENMASK(15, 8)
+
+#define AIROHA_GPON_TO1_TIMEOUT_MS 10000
+#define AIROHA_GPON_TO2_TIMEOUT_MS 10000
+
+static char *ploam_password;
+module_param(ploam_password, charp, 0400);
+MODULE_PARM_DESC(ploam_password,
+                 "GPON PLOAM password, up to 10 ASCII characters");
+
+static unsigned short gpon_response_time;
+module_param(gpon_response_time, ushort, 0400);
+MODULE_PARM_DESC(gpon_response_time,
+                 "GPON response time written to ACTIVATION_PARAM[15:0]");
+
 /* PLOAMd/Ploamu data registers carry four wire bytes little-endian. */
 #define AIROHA_GPON_PLOAM_WORD(_b, _o)                              \
 	((u32)(_b)[(_o)] | (u32)(_b)[(_o) + 1] << 8 |             \
@@ -136,15 +160,24 @@
 #define AIROHA_GPON_PLOAMD_POPUP               0x0c
 #define AIROHA_GPON_PLOAMD_REQUEST_KEY         0x0d
 #define AIROHA_GPON_PLOAMD_CONFIGURE_PORT_ID   0x0e
+#define AIROHA_GPON_PLOAMD_BER_INTERVAL        0x12
 #define AIROHA_GPON_PLOAMD_KEY_SWITCHING_TIME  0x13
 #define AIROHA_GPON_PLOAMD_EXTENDED_BURST      0x14
+#define AIROHA_GPON_PLOAMD_RANGING_ADJUSTMENT  0x17
 
-/* Upstream PLOAM message IDs (G.984.3). */
+/* Disable_Serial_Number modes. */
+#define AIROHA_GPON_DISABLE_PARTICIPATE_ALL 0x0f
+#define AIROHA_GPON_DISABLE_PARTICIPATE     0x00
+#define AIROHA_GPON_DISABLE_DENIED          0xff
+#define AIROHA_GPON_DISABLE_DENIED_ALL      0xf0
+
+/* Upstream PLOAM message IDs (vendor G.984.3 layout). */
 #define AIROHA_GPON_PLOAMU_SERIAL_NUMBER 0x01
 #define AIROHA_GPON_PLOAMU_PASSWORD      0x02
-#define AIROHA_GPON_PLOAMU_REGISTRATION  0x03
-#define AIROHA_GPON_PLOAMU_ACKNOWLEDGE   0x04
-#define AIROHA_GPON_PLOAMU_KEY_REPORT    0x05
+#define AIROHA_GPON_PLOAMU_DYING_GASP    0x03
+#define AIROHA_GPON_PLOAMU_ENCRYPTION_KEY 0x05
+#define AIROHA_GPON_PLOAMU_REI           0x08
+#define AIROHA_GPON_PLOAMU_ACKNOWLEDGE   0x09
 
 /* GPON interrupt bits in GPON_INT_STATUS/ENABLE. */
 #define AIROHA_GPON_INT_PLOAMD_RECV   BIT(0)
@@ -191,7 +224,6 @@
 #define AIROHA_GPON_PHY_RX_MODE_GPON 0
 
 #define AIROHA_GPON_MAX_PLOAM_DRAIN 20
-#define AIROHA_GPON_O6_RECOVERY_MS   500
 
 static inline u32 airoha_gpon_read(struct airoha_xpon *xpon, u32 reg)
 {
@@ -218,8 +250,30 @@ static bool airoha_xpon_gpon_active(struct airoha_xpon *xpon)
 	       xpon->active_mode == AIROHA_XPON_MODE_GPON;
 }
 
+static void airoha_xpon_gpon_program_identity(struct airoha_xpon *xpon);
+
+static void airoha_xpon_gpon_program_t3(struct airoha_xpon *xpon)
+{
+	u32 value;
+
+	if (!xpon->gpon.ext_burst_valid)
+		return;
+
+	value = airoha_gpon_read(xpon, AIROHA_GPON_TYPE3_COUNT);
+	value |= AIROHA_GPON_TYPE3_EXT_BURST_EN;
+	value &= ~(AIROHA_GPON_TYPE3_O3_MASK |
+	           AIROHA_GPON_TYPE3_O5_MASK);
+	value |= FIELD_PREP(AIROHA_GPON_TYPE3_O3_MASK,
+	                    xpon->gpon.o3_t3_preamble);
+	value |= FIELD_PREP(AIROHA_GPON_TYPE3_O5_MASK,
+	                    xpon->gpon.o5_t3_preamble);
+	airoha_gpon_write(xpon, AIROHA_GPON_TYPE3_COUNT, value);
+}
+
 void airoha_xpon_gpon_set_onu_state(struct airoha_xpon *xpon, u8 state)
 {
+	u8 previous = xpon->onu_state;
+
 	if (!airoha_xpon_gpon_active(xpon))
 		return;
 
@@ -227,6 +281,33 @@ void airoha_xpon_gpon_set_onu_state(struct airoha_xpon *xpon, u8 state)
 	airoha_gpon_update_bits(xpon, AIROHA_GPON_ONU_STATE,
 	                        GENMASK(2, 0), state);
 	xpon->onu_state = state;
+	xpon->gpon.state_since = jiffies;
+
+	if (state == AIROHA_GPON_O5 || state == AIROHA_GPON_O6)
+		airoha_gpon_update_bits(
+			xpon, AIROHA_GPON_PLOAMD_FILTER_O5,
+			AIROHA_GPON_PLOAMD_FILTER_UPSTREAM_OVERHEAD |
+				AIROHA_GPON_PLOAMD_FILTER_EXT_BURST,
+			AIROHA_GPON_PLOAMD_FILTER_UPSTREAM_OVERHEAD |
+				AIROHA_GPON_PLOAMD_FILTER_EXT_BURST);
+	else if (previous == AIROHA_GPON_O5 || previous == AIROHA_GPON_O6)
+		airoha_gpon_update_bits(
+			xpon, AIROHA_GPON_PLOAMD_FILTER_O5,
+			AIROHA_GPON_PLOAMD_FILTER_UPSTREAM_OVERHEAD |
+				AIROHA_GPON_PLOAMD_FILTER_EXT_BURST, 0);
+
+	/*
+	 * The MAC may clear the identity across reset/activation epochs; keep
+	 * the SN present before the hardware emits an autonomous O3 SN burst.
+	 */
+	if (state == AIROHA_GPON_O2 || state == AIROHA_GPON_O3 ||
+	    state == AIROHA_GPON_O4)
+		airoha_xpon_gpon_program_identity(xpon);
+
+	if (state == AIROHA_GPON_O3 || state == AIROHA_GPON_O4 ||
+	    state == AIROHA_GPON_O5)
+		airoha_xpon_gpon_program_t3(xpon);
+
 	airoha_xpon_leds_update(xpon);
 }
 
@@ -274,9 +355,24 @@ int airoha_xpon_gpon_set_tcont(struct airoha_xpon *xpon, u8 index,
                                u16 alloc_id, bool valid)
 {
 	u16 field;
+	u32 command;
+	int ret;
 
-	if (index >= 16 || alloc_id > AIROHA_GPON_ALLOC_ID_MASK)
+	if (index >= 32 || alloc_id > AIROHA_GPON_ALLOC_ID_MASK)
 		return -EINVAL;
+
+	if (index >= 16) {
+		command = AIROHA_GPON_TCONT_CMD_WRITE |
+		          FIELD_PREP(AIROHA_GPON_TCONT_INDEX, index - 16) |
+		          FIELD_PREP(AIROHA_GPON_ALLOC_ID_MASK, alloc_id);
+		if (valid)
+			command |= AIROHA_GPON_TCONT_VALID;
+		airoha_gpon_write(xpon, AIROHA_GPON_TCONT_CMD, command);
+		ret = airoha_gpon_wait_command(xpon,
+		                               AIROHA_GPON_TCONT_STATUS,
+		                               AIROHA_GPON_TCONT_CMD_DONE);
+		return ret ? -ETIMEDOUT : 0;
+	}
 
 	/* T-CONT 0..15 are two 16-bit fields per 32-bit alloc-ID register. */
 	field = alloc_id & AIROHA_GPON_ALLOC_ID_MASK;
@@ -300,10 +396,25 @@ int airoha_xpon_gpon_set_tcont(struct airoha_xpon *xpon, u8 index,
 int airoha_xpon_gpon_get_tcont(struct airoha_xpon *xpon, u8 index,
                                u16 *alloc_id, bool *valid)
 {
-	u32 value;
+	u32 command, status, value;
+	int ret;
 
-	if (index >= 16)
+	if (index >= 32)
 		return -EINVAL;
+
+	if (index >= 16) {
+		command = FIELD_PREP(AIROHA_GPON_TCONT_INDEX, index - 16);
+		airoha_gpon_write(xpon, AIROHA_GPON_TCONT_CMD, command);
+		ret = airoha_gpon_wait_command(xpon,
+		                               AIROHA_GPON_TCONT_STATUS,
+		                               AIROHA_GPON_TCONT_CMD_DONE);
+		if (ret)
+			return -ETIMEDOUT;
+		status = airoha_gpon_read(xpon, AIROHA_GPON_TCONT_STATUS);
+		*alloc_id = status & AIROHA_GPON_ALLOC_ID_MASK;
+		*valid = !!(status & BIT(16));
+		return 0;
+	}
 
 	value = airoha_gpon_read(xpon,
 	                         AIROHA_GPON_TCONT_ALLOC_ID_01 +
@@ -313,6 +424,46 @@ int airoha_xpon_gpon_get_tcont(struct airoha_xpon *xpon, u8 index,
 	*alloc_id = value & AIROHA_GPON_ALLOC_ID_MASK;
 	*valid = !!(value & BIT(15));
 	return 0;
+}
+
+static int airoha_xpon_gpon_ensure_tcont(struct airoha_xpon *xpon,
+                                         u16 alloc_id)
+{
+	unsigned int i;
+	int first_free = -1;
+
+	for (i = 1; i < 32; i++) {
+		u16 alloc;
+		bool valid;
+
+		if (airoha_xpon_gpon_get_tcont(xpon, i, &alloc, &valid))
+			return -EIO;
+		if (valid && alloc == alloc_id)
+			return 0;
+		if (!valid && first_free < 0)
+			first_free = i;
+	}
+	if (first_free < 0)
+		return -ENOSPC;
+
+	return airoha_xpon_gpon_set_tcont(xpon, first_free, alloc_id, true);
+}
+
+static void airoha_xpon_gpon_remove_tcont(struct airoha_xpon *xpon,
+                                          u16 alloc_id)
+{
+	unsigned int i;
+
+	for (i = 1; i < 32; i++) {
+		u16 alloc;
+		bool valid;
+
+		if (!airoha_xpon_gpon_get_tcont(xpon, i, &alloc, &valid) &&
+		    valid && alloc == alloc_id) {
+			airoha_xpon_gpon_set_tcont(xpon, i, 0x3ff, false);
+			return;
+		}
+	}
 }
 
 void airoha_xpon_gpon_clear_tconts(struct airoha_xpon *xpon)
@@ -422,6 +573,9 @@ int airoha_xpon_gpon_try_arm_upstream(struct airoha_xpon *xpon)
 
 	if (READ_ONCE(xpon->tx_armed))
 		return 0;
+	/* O7 emergency stop keeps the laser off until Disable_SN clears it. */
+	if (xpon->onu_state == AIROHA_GPON_O7)
+		return 0;
 	if (READ_ONCE(xpon->stopping) || !xpon->optical_signal ||
 	    !xpon->mac_initialized ||
 	    !xpon->identity.active_identity.serial_configured)
@@ -440,7 +594,7 @@ int airoha_xpon_gpon_try_arm_upstream(struct airoha_xpon *xpon)
 	dev_info(xpon->dev,
 	         "GPON upstream gate enabled; SN=%s, MAC O%u\n",
 	         xpon->identity.active_identity.serial_source,
-	         xpon->onu_state);
+	         (unsigned int)xpon->onu_state);
 	return 0;
 }
 
@@ -516,8 +670,28 @@ static int airoha_xpon_gpon_send_ploamu(struct airoha_xpon *xpon,
 			xpon, AIROHA_GPON_PLOAMU_FIFO_DATA,
 			AIROHA_GPON_PLOAM_WORD(message, i * 4));
 	xpon->gpon.ploamu_count++;
+	WRITE_ONCE(xpon->stats.mib_total[AIROHA_XPON_MIB_PLOAMU_TX],
+	           xpon->gpon.ploamu_count);
 
 	return 0;
+}
+
+static void airoha_xpon_gpon_send_ack(struct airoha_xpon *xpon,
+                                      const u8 message[12])
+{
+	u8 ack[12] = {};
+	unsigned int i;
+
+	/* Vendor Acknowledge payload embeds the original message bytes 0..8. */
+	ack[0] = xpon->onu_id;
+	ack[1] = AIROHA_GPON_PLOAMU_ACKNOWLEDGE;
+	ack[2] = message[1];
+	memcpy(ack + 3, message, 9);
+
+	/* The OLT expects the acknowledgement to be repeated. */
+	for (i = 0; i < 3; i++)
+		if (airoha_xpon_gpon_send_ploamu(xpon, ack))
+			break;
 }
 
 static void airoha_xpon_gpon_send_password(struct airoha_xpon *xpon)
@@ -525,13 +699,43 @@ static void airoha_xpon_gpon_send_password(struct airoha_xpon *xpon)
 	struct airoha_xpon_identity *identity =
 		&xpon->identity.active_identity;
 	u8 message[12] = {};
+	u8 password[AIROHA_GPON_PASSWORD_LEN] = {};
+	unsigned int i;
+
+	if (xpon->gpon.password_configured)
+		memcpy(password, xpon->gpon.password, sizeof(password));
+	else if (identity->registration_id_configured)
+		memcpy(password, identity->registration_id, sizeof(password));
 
 	message[0] = xpon->onu_id;
 	message[1] = AIROHA_GPON_PLOAMU_PASSWORD;
-	/* G.984.3 passwords are ten bytes; use Registration-ID if configured. */
-	if (identity->registration_id_configured)
-		memcpy(message + 2, identity->registration_id, 10);
-	airoha_xpon_gpon_send_ploamu(xpon, message);
+	memcpy(message + 2, password, sizeof(password));
+
+	/* The vendor stack repeats the Password message three times. */
+	for (i = 0; i < 3; i++)
+		if (airoha_xpon_gpon_send_ploamu(xpon, message))
+			break;
+
+	memzero_explicit(password, sizeof(password));
+}
+
+void airoha_xpon_gpon_send_dying_gasp(struct airoha_xpon *xpon)
+{
+	u8 message[12] = {};
+	unsigned int i;
+
+	if (!xpon || !READ_ONCE(xpon->tx_armed) ||
+	    xpon->onu_id == AIROHA_GPON_BROADCAST_ID)
+		return;
+
+	message[0] = xpon->onu_id;
+	message[1] = AIROHA_GPON_PLOAMU_DYING_GASP;
+
+	mutex_lock(&xpon->ploam_lock);
+	for (i = 0; i < 3; i++)
+		if (airoha_xpon_gpon_send_ploamu(xpon, message))
+			break;
+	mutex_unlock(&xpon->ploam_lock);
 }
 
 static void airoha_xpon_gpon_handle_ploamd(struct airoha_xpon *xpon,
@@ -539,6 +743,10 @@ static void airoha_xpon_gpon_handle_ploamd(struct airoha_xpon *xpon,
 {
 	u8 type = message[1];
 	u8 dest = message[0];
+	u8 alloc_type;
+	u16 alloc_id;
+	u16 gem_id;
+	bool activate;
 	u32 value;
 	int ret = 0;
 
@@ -551,22 +759,26 @@ static void airoha_xpon_gpon_handle_ploamd(struct airoha_xpon *xpon,
 
 	switch (type) {
 	case AIROHA_GPON_PLOAMD_UPSTREAM_OVERHEAD:
-		/* b2 response time, b3/b4 preambles, b5 guard, b6 delimiter. */
-		xpon->gpon.response_time = message[2];
-		airoha_gpon_update_bits(xpon, AIROHA_GPON_ACTIVATION_PARAM,
-		                        GENMASK(15, 0),
-		                        xpon->gpon.response_time);
-		airoha_gpon_write(
-			xpon, AIROHA_GPON_PREAMBLE_BITS,
-			(u32)message[3] | (u32)message[4] << 8);
-		airoha_gpon_update_bits(xpon, AIROHA_GPON_GUARD_BITS,
-		                        GENMASK(7, 0), message[5]);
-		airoha_gpon_update_bits(xpon, AIROHA_GPON_DELIMITER_BITS,
-		                        GENMASK(7, 0), message[6]);
+		if (xpon->onu_state != AIROHA_GPON_O2)
+			break;
 		/*
-		 * Pre-assigned delay: bit 13 of the byte-8 word selects the
-		 * sign/flag bit and bytes 10..11 carry the delay value.
+		 * Vendor layout: b2=guard, b3..b5=T1/T2/T3 preambles,
+		 * b6..b8=24-bit delimiter, b9 flags, b10..b11 delay.
 		 */
+		airoha_gpon_update_bits(xpon, AIROHA_GPON_GUARD_BITS,
+		                        GENMASK(7, 0), message[2]);
+		airoha_gpon_update_bits(
+			xpon, AIROHA_GPON_PREAMBLE_BITS, GENMASK(15, 0),
+			(u32)message[3] | (u32)message[4] << 8);
+		/*
+		 * Upstream_Overhead carries the initial T3 preamble, but a
+		 * preceding Extended_Burst_Length is more specific.
+		 */
+		if (!xpon->gpon.ext_burst_valid) {
+			xpon->gpon.o3_t3_preamble = message[5];
+			xpon->gpon.o5_t3_preamble = message[5];
+			xpon->gpon.ext_burst_valid = true;
+		}
 		value = airoha_gpon_read(xpon, AIROHA_GPON_PREASSIGNED_DELAY);
 		value &= ~(BIT(31) | GENMASK(15, 0));
 		if (message[9] & BIT(5))
@@ -576,7 +788,9 @@ static void airoha_xpon_gpon_handle_ploamd(struct airoha_xpon *xpon,
 		airoha_xpon_set_onu_state(xpon, AIROHA_GPON_O3);
 		break;
 	case AIROHA_GPON_PLOAMD_ASSIGN_ONU_ID:
-		if (xpon->onu_state != AIROHA_GPON_O3)
+		/* The hardware SN handshake can complete before software sees O3. */
+		if (xpon->onu_state != AIROHA_GPON_O2 &&
+		    xpon->onu_state != AIROHA_GPON_O3)
 			break;
 		if (!xpon->identity.active_identity.serial_configured ||
 		    memcmp(message + 3,
@@ -594,14 +808,20 @@ static void airoha_xpon_gpon_handle_ploamd(struct airoha_xpon *xpon,
 		airoha_xpon_set_onu_state(xpon, AIROHA_GPON_O4);
 		dev_info(xpon->dev,
 		         "GPON Assign_ONU_ID: ONU-ID=%u, entering O4\n",
-		         xpon->onu_id);
+		         (unsigned int)xpon->onu_id);
 		break;
 	case AIROHA_GPON_PLOAMD_RANGING_TIME:
+		if (dest != xpon->onu_id)
+			break;
+		/* b2 bit0=1 is the protection path; never touch the main EqD. */
+		if (message[2] & BIT(0))
+			break;
 		value = get_unaligned_be32(message + 3);
 		xpon->gpon.eqd = value;
 		airoha_gpon_write(xpon, AIROHA_GPON_EQD, value);
-		if (xpon->onu_state == AIROHA_GPON_O4 && !(message[2] & BIT(0))) {
+		if (xpon->onu_state == AIROHA_GPON_O4) {
 			/* Absolute ranging completes O4 and opens the BM data path. */
+			airoha_xpon_gpon_release_mac_interfaces(xpon);
 			airoha_gpon_update_bits(xpon, AIROHA_GPON_GLOBAL_CONFIG,
 			                        AIROHA_GPON_GLOBAL_ACTIVE,
 			                        AIROHA_GPON_GLOBAL_ACTIVE);
@@ -625,80 +845,102 @@ static void airoha_xpon_gpon_handle_ploamd(struct airoha_xpon *xpon,
 		}
 		break;
 	case AIROHA_GPON_PLOAMD_ASSIGN_ALLOC_ID:
-		if (xpon->onu_state != AIROHA_GPON_O5)
+		if (xpon->onu_state != AIROHA_GPON_O5 ||
+		    dest != xpon->onu_id)
 			break;
-		value = ((message[2] & 0x3f) << 8) | message[3];
-		if (message[4] == 0xff) {
+		/* Vendor layout: 12-bit Alloc-ID split across b2/b3, type in b4. */
+		alloc_id = ((u16)message[2] << 4) | (message[3] >> 4);
+		alloc_type = message[4];
+		if (alloc_type == 0xff) {
+			airoha_xpon_gpon_remove_tcont(xpon, alloc_id);
+		} else if (alloc_type == 0x01) {
 			unsigned int i;
 
-			for (i = 1; i < 16; i++) {
-				u16 alloc;
-				bool valid;
-
-				if (!airoha_xpon_gpon_get_tcont(xpon, i, &alloc,
-				                                &valid) &&
-				    valid && alloc == value) {
-					airoha_xpon_gpon_set_tcont(
-						xpon, i, 0x3ff, false);
-					break;
-				}
-			}
-		} else if (message[4] == 0x01) {
-			unsigned int i;
-
-			for (i = 1; i < 16; i++) {
+			for (i = 1; i < 32; i++) {
 				u16 alloc;
 				bool valid;
 
 				if (airoha_xpon_gpon_get_tcont(xpon, i, &alloc,
 				                                &valid))
 					continue;
-				if (valid && alloc == value)
+				if (valid && alloc == alloc_id)
 					break;
 				if (!valid) {
 					airoha_xpon_gpon_set_tcont(
-						xpon, i, value, true);
+						xpon, i, alloc_id, true);
 					break;
 				}
 			}
-			if (i == 16)
+			if (i == 32)
 				dev_warn_ratelimited(
 					xpon->dev,
 					"GPON no free T-CONT for Alloc-ID %u\n",
-					value);
+					(unsigned int)alloc_id);
 			if (READ_ONCE(xpon->data_path.pending_count))
 				atomic_set(&xpon->data_path_retry_pending, 1);
 			dev_info(xpon->dev,
-			         "GPON Assign_Alloc-ID: %u\n", value);
+			         "GPON Assign_Alloc-ID: %u\n",
+		         (unsigned int)alloc_id);
 		} else {
 			ret = -EINVAL;
 		}
+		if (ret != -EINVAL)
+			airoha_xpon_gpon_send_ack(xpon, message);
 		break;
 	case AIROHA_GPON_PLOAMD_CONFIGURE_PORT_ID:
-		/* Configure_Port-ID carries the OMCI GEM port. */
-		value = ((message[2] & 0x0f) << 8) | message[3];
-		xpon->gpon.omci_gem_id = value;
-		xpon->gpon.omci_gem_valid = true;
-		airoha_gpon_update_bits(xpon, AIROHA_GPON_OMCI_GEM_PORT,
-		                        AIROHA_GPON_OMCI_GEM_VALID |
-		                                AIROHA_GPON_OMCI_GEM_ID,
-		                        AIROHA_GPON_OMCI_GEM_VALID |
-		                                value);
-		/* Make the OMCI GEM valid in the shared GEM port table. */
-		ret = airoha_xpon_gpon_set_gem(xpon, value, true, false);
+		if (dest != xpon->onu_id)
+			break;
+		activate = message[2] & BIT(0);
+		gem_id = ((u16)message[3] << 4) | (message[4] >> 4);
+		if (xpon->onu_state != AIROHA_GPON_O4 &&
+		    xpon->onu_state != AIROHA_GPON_O5)
+			break;
+		if (activate) {
+			xpon->gpon.omci_gem_id = gem_id;
+			xpon->gpon.omci_gem_valid = true;
+			airoha_gpon_update_bits(
+				xpon, AIROHA_GPON_OMCI_GEM_PORT,
+				AIROHA_GPON_OMCI_GEM_VALID |
+					AIROHA_GPON_OMCI_GEM_ID,
+				AIROHA_GPON_OMCI_GEM_VALID | gem_id);
+			/* Make the OMCI GEM valid in the shared GEM table. */
+			ret = airoha_xpon_gpon_set_gem(xpon, gem_id, true,
+			                               false);
+			/* The OMCI path also needs the ONU-ID Alloc-ID T-CONT. */
+			if (xpon->onu_id != AIROHA_GPON_BROADCAST_ID)
+				airoha_xpon_gpon_ensure_tcont(
+					xpon, xpon->onu_id);
+			dev_info(xpon->dev, "GPON OMCI GEM port: %u\n",
+			         (unsigned int)gem_id);
+		} else {
+			xpon->gpon.omci_gem_valid = false;
+			xpon->gpon.omci_gem_id = 0;
+			airoha_gpon_update_bits(
+				xpon, AIROHA_GPON_OMCI_GEM_PORT,
+				AIROHA_GPON_OMCI_GEM_VALID |
+					AIROHA_GPON_OMCI_GEM_ID, 0);
+			airoha_xpon_gpon_set_gem(xpon, gem_id, false, false);
+			/* The OMCI T-CONT is tied to the ONU-ID Alloc-ID. */
+			airoha_xpon_gpon_remove_tcont(xpon, xpon->onu_id);
+			dev_info(xpon->dev,
+			         "GPON OMCI GEM port deactivated: %u\n",
+			         (unsigned int)gem_id);
+		}
 		airoha_xpon_update_omci_link(xpon);
-		dev_info(xpon->dev, "GPON OMCI GEM port: %u\n", value);
+		airoha_xpon_gpon_send_ack(xpon, message);
 		break;
 	case AIROHA_GPON_PLOAMD_ENCRYPTED_PORT_ID:
-		/* G.984.3 carries a 12-bit GEM Port-ID. */
-		value = ((message[2] & 0x0f) << 8) | message[3];
-		/* Bit 0 of the flags byte selects downstream encryption. */
-		if (message[4] & BIT(0))
-			set_bit(value, xpon->gpon.encrypted_gems);
+		if (dest != xpon->onu_id)
+			break;
+		gem_id = ((u16)message[3] << 4) | (message[4] >> 4);
+		/* Vendor encoding: 0b11 selects downstream encryption. */
+		activate = (message[2] & 0x3) == 0x3;
+		if (activate)
+			set_bit(gem_id, xpon->gpon.encrypted_gems);
 		else
-			clear_bit(value, xpon->gpon.encrypted_gems);
-		ret = airoha_xpon_gpon_set_gem(xpon, value, true,
-		                               !!(message[4] & BIT(0)));
+			clear_bit(gem_id, xpon->gpon.encrypted_gems);
+		ret = airoha_xpon_gpon_set_gem(xpon, gem_id, true, activate);
+		airoha_xpon_gpon_send_ack(xpon, message);
 		break;
 	case AIROHA_GPON_PLOAMD_REQUEST_PASSWORD:
 		airoha_xpon_gpon_send_password(xpon);
@@ -709,25 +951,77 @@ static void airoha_xpon_gpon_handle_ploamd(struct airoha_xpon *xpon,
 		xpon->gpon.data_key_valid = true;
 		airoha_xpon_gpon_program_key(xpon, xpon->gpon.data_key);
 		break;
+	case AIROHA_GPON_PLOAMD_BER_INTERVAL:
+		if (dest != xpon->onu_id &&
+		    dest != AIROHA_GPON_BROADCAST_ID)
+			break;
+		if (xpon->onu_state == AIROHA_GPON_O5) {
+			/* Frame count is converted to milliseconds as in the vendor. */
+			xpon->gpon.ber_interval_ms =
+				get_unaligned_be32(message + 2) >> 3;
+		}
+		airoha_xpon_gpon_send_ack(xpon, message);
+		break;
 	case AIROHA_GPON_PLOAMD_KEY_SWITCHING_TIME:
+		if (dest != xpon->onu_id)
+			break;
 		airoha_gpon_write(
 			xpon, AIROHA_GPON_AES_SF_COUNTER,
 			get_unaligned_be32(message + 2) & GENMASK(29, 0));
 		if (xpon->gpon.data_key_valid &&
 		    !airoha_xpon_gpon_start_key_switch(xpon))
 			xpon->gpon.key_active = true;
+		airoha_xpon_gpon_send_ack(xpon, message);
 		break;
 	case AIROHA_GPON_PLOAMD_DEACTIVATE:
 		xpon->gpon.deactivate_count++;
 		atomic_set(&xpon->mac_restart_pending, 1);
 		break;
 	case AIROHA_GPON_PLOAMD_DISABLE_SN:
-		xpon->onu_id = AIROHA_GPON_BROADCAST_ID;
-		airoha_gpon_update_bits(xpon, AIROHA_GPON_ONU_ID,
-		                        AIROHA_GPON_ONU_ID_VALID |
-		                                AIROHA_GPON_ONU_ID_MASK,
-		                        AIROHA_GPON_BROADCAST_ID);
-		airoha_xpon_set_onu_state(xpon, AIROHA_GPON_O2);
+		if (dest != AIROHA_GPON_BROADCAST_ID)
+			break;
+		if (xpon->onu_state == AIROHA_GPON_O7) {
+			bool participate_all =
+				message[2] ==
+				AIROHA_GPON_DISABLE_PARTICIPATE_ALL;
+			bool participate_sn =
+				message[2] == AIROHA_GPON_DISABLE_PARTICIPATE &&
+				xpon->identity.active_identity
+					.serial_configured &&
+				!memcmp(message + 3,
+				        xpon->identity.active_identity
+				                .serial_number,
+				        8);
+
+			if (participate_all || participate_sn) {
+				airoha_xpon_set_onu_state(xpon,
+				                          AIROHA_GPON_O2);
+				airoha_xpon_gpon_try_arm_upstream(xpon);
+				dev_info(xpon->dev,
+				         "GPON Disable_SN participate: leaving O7\n");
+			}
+		} else if (xpon->onu_state != AIROHA_GPON_O1) {
+			bool denied_all =
+				message[2] ==
+				AIROHA_GPON_DISABLE_DENIED_ALL;
+			bool denied_sn =
+				message[2] == AIROHA_GPON_DISABLE_DENIED &&
+				xpon->identity.active_identity
+					.serial_configured &&
+				!memcmp(message + 3,
+				        xpon->identity.active_identity
+				                .serial_number,
+				        8);
+
+			if (denied_all || denied_sn) {
+				airoha_xpon_set_onu_state(xpon,
+				                          AIROHA_GPON_O7);
+				airoha_xpon_gpon_disarm_upstream(
+					xpon, "disable-sn O7");
+				dev_warn(xpon->dev,
+				         "GPON Disable_SN denied: entering O7 emergency stop\n");
+			}
+		}
 		break;
 	case AIROHA_GPON_PLOAMD_POPUP:
 		if (xpon->onu_state == AIROHA_GPON_O5) {
@@ -736,8 +1030,31 @@ static void airoha_xpon_gpon_handle_ploamd(struct airoha_xpon *xpon,
 		}
 		break;
 	case AIROHA_GPON_PLOAMD_EXTENDED_BURST:
-		airoha_gpon_update_bits(xpon, AIROHA_GPON_TYPE3_COUNT,
-		                        GENMASK(7, 0), message[2]);
+		xpon->gpon.o3_t3_preamble = message[2];
+		xpon->gpon.o5_t3_preamble = message[3];
+		xpon->gpon.ext_burst_valid = true;
+		if (xpon->onu_state == AIROHA_GPON_O3 ||
+		    xpon->onu_state == AIROHA_GPON_O4 ||
+		    xpon->onu_state == AIROHA_GPON_O5)
+			airoha_xpon_gpon_program_t3(xpon);
+		break;
+	case AIROHA_GPON_PLOAMD_RANGING_ADJUSTMENT:
+		if (dest != xpon->onu_id &&
+		    dest != AIROHA_GPON_BROADCAST_ID)
+			break;
+		if (xpon->onu_state == AIROHA_GPON_O5) {
+			value = get_unaligned_be32(message + 3);
+			if (value) {
+				if (message[2] & BIT(1))
+					xpon->gpon.eqd -= min(value,
+					                      xpon->gpon.eqd);
+				else
+					xpon->gpon.eqd += value;
+				airoha_gpon_write(xpon, AIROHA_GPON_EQD,
+				                  xpon->gpon.eqd);
+			}
+		}
+		airoha_xpon_gpon_send_ack(xpon, message);
 		break;
 	default:
 		/* BER/PEE/PST/PonID/Swift_Popup/Sleep_Allow are informational. */
@@ -745,6 +1062,8 @@ static void airoha_xpon_gpon_handle_ploamd(struct airoha_xpon *xpon,
 	}
 
 	xpon->gpon.ploamd_count++;
+	WRITE_ONCE(xpon->stats.mib_total[AIROHA_XPON_MIB_PLOAMD_RX],
+	           xpon->gpon.ploamd_count);
 	if (ret)
 		xpon->gpon.ploamd_rejected++;
 }
@@ -833,6 +1152,36 @@ void airoha_xpon_gpon_debug_mac(struct airoha_xpon *xpon, struct seq_file *m)
 	           airoha_gpon_read(xpon, AIROHA_GPON_SN_ONU_INFO),
 	           airoha_gpon_read(xpon, AIROHA_GPON_O3_O4_PLOAM_CTRL),
 	           airoha_gpon_read(xpon, AIROHA_GPON_AES_KEY_SWITCH));
+
+	seq_printf(m,
+	           "rx_gtc: %u\n"
+	           "rx_gem: %u\n"
+	           "tx_gem: %u\n"
+	           "tx_bst: %u\n"
+	           "rx_crc_error: %u\n"
+	           "gem_hec_one_bit: %u\n"
+	           "gem_hec_two_bit: %u\n"
+	           "gem_hec_uncorrectable: %u\n"
+	           "ploamd_received: %u\n"
+	           "ploamu_sent: %u\n"
+	           "ploamd_rejected: %u\n"
+	           "o3_t3_preamble: %u\n"
+	           "o5_t3_preamble: %u\n",
+	           airoha_gpon_read(xpon, AIROHA_GPON_RX_GTC_COUNTER),
+	           airoha_gpon_read(xpon, AIROHA_GPON_RX_GEM_COUNTER),
+	           airoha_gpon_read(xpon, AIROHA_GPON_TX_GEM_COUNTER),
+	           airoha_gpon_read(xpon, AIROHA_GPON_TX_BST_COUNTER),
+	           airoha_gpon_read(xpon, AIROHA_GPON_RX_CRC_COUNTER),
+	           airoha_gpon_read(xpon,
+	                            AIROHA_GPON_RX_GEM_HEC1_COUNTER),
+	           airoha_gpon_read(xpon,
+	                            AIROHA_GPON_RX_GEM_HEC2_COUNTER),
+	           airoha_gpon_read(xpon,
+	                            AIROHA_GPON_RX_GEM_HECUC_COUNTER),
+	           xpon->gpon.ploamd_count, xpon->gpon.ploamu_count,
+	           xpon->gpon.ploamd_rejected,
+	           (unsigned int)xpon->gpon.o3_t3_preamble,
+	           (unsigned int)xpon->gpon.o5_t3_preamble);
 }
 
 irqreturn_t airoha_xpon_gpon_phy_irq(struct airoha_xpon *xpon)
@@ -1001,6 +1350,18 @@ static int airoha_xpon_gpon_enable_digital_rx(struct airoha_xpon *xpon)
 
 int airoha_xpon_gpon_prepare(struct airoha_xpon *xpon)
 {
+	if (ploam_password && *ploam_password &&
+	    !xpon->gpon.password_configured) {
+		size_t length = min_t(size_t, strlen(ploam_password),
+		                      AIROHA_GPON_PASSWORD_LEN);
+
+		memset(xpon->gpon.password, 0, sizeof(xpon->gpon.password));
+		memcpy(xpon->gpon.password, ploam_password, length);
+		xpon->gpon.password_configured = true;
+	}
+
+	xpon->gpon.response_time = gpon_response_time;
+
 	airoha_gpon_write(xpon, AIROHA_GPON_INT_ENABLE, 0);
 	airoha_gpon_update_bits(xpon, AIROHA_GPON_MAC_BM_STOP,
 	                        AIROHA_GPON_MBI_MPI_STOP_MASK,
@@ -1055,7 +1416,7 @@ int airoha_xpon_gpon_start_rx(struct airoha_xpon *xpon)
 	         xpon->mac_irq,
 	         FIELD_GET(AIROHA_GPON_ONU_ID_MASK, onu_id),
 	         onu_id & AIROHA_GPON_ONU_ID_VALID ? "valid" : "invalid",
-	         xpon->onu_state);
+	         (unsigned int)xpon->onu_state);
 	return 0;
 }
 
@@ -1076,6 +1437,7 @@ static int airoha_xpon_gpon_start_control(struct airoha_xpon *xpon)
 	airoha_gpon_write(xpon, AIROHA_GPON_MAC_SET,
 	                  value | AIROHA_GPON_MAC_SET_RESET);
 
+	/* gpon_enable() releases MBI/MPI before entering O2. */
 	airoha_xpon_gpon_release_mac_interfaces(xpon);
 	airoha_gpon_update_bits(xpon, AIROHA_GPON_GLOBAL_CONFIG,
 	                        AIROHA_GPON_GLOBAL_ACTIVE, 0);
@@ -1151,7 +1513,7 @@ void airoha_xpon_gpon_stop_rx(struct airoha_xpon *xpon)
 	airoha_gpon_update_bits(xpon, AIROHA_GPON_MAC_SET,
 	                        AIROHA_GPON_MAC_SET_RESET, 0);
 	airoha_xpon_gpon_clear_assignment(xpon);
-	xpon->onu_state = AIROHA_GPON_O1;
+	airoha_xpon_gpon_set_onu_state(xpon, AIROHA_GPON_O1);
 	xpon->mac_initialized = false;
 	xpon->burst_profile_programmed = false;
 	xpon->rx_active = false;
@@ -1283,6 +1645,12 @@ void airoha_xpon_gpon_advance(struct airoha_xpon *xpon, u32 phy_events,
 	u32 sync_state = FIELD_GET(AIROHA_XGPON_PHY_RX_SYNC_MASK, sync);
 	int ret;
 
+	/*
+	 * Some MAC revisions do not raise PLOAMD_RECV for every message.
+	 * Drain the FIFO on the link poll as a safety net.
+	 */
+	airoha_xpon_gpon_drain_ploamd(xpon);
+
 	if (atomic_xchg(&xpon->mac_restart_pending, 0) && xpon->mac_initialized)
 		airoha_xpon_gpon_restart_mac(xpon, "OLT Deactivate");
 	if (atomic_xchg(&xpon->data_path_retry_pending, 0))
@@ -1321,6 +1689,22 @@ void airoha_xpon_gpon_advance(struct airoha_xpon *xpon, u32 phy_events,
 				return;
 			}
 		}
+
+		/* Vendor TO1: O3/O4 must finish activation within 10 seconds. */
+		if ((xpon->onu_state == AIROHA_GPON_O3 ||
+		     xpon->onu_state == AIROHA_GPON_O4) &&
+		    time_after(jiffies, xpon->gpon.state_since +
+		                                msecs_to_jiffies(
+		                                        AIROHA_GPON_TO1_TIMEOUT_MS))) {
+			dev_warn_ratelimited(
+				xpon->dev,
+				"GPON TO1 expired in O%u; restarting activation\n",
+				(unsigned int)xpon->onu_state);
+			airoha_xpon_gpon_restart_mac(xpon, "TO1");
+			*delay = msecs_to_jiffies(AIROHA_XPON_RETRAIN_RETRY_MS);
+			return;
+		}
+
 		ret = airoha_xpon_gpon_try_arm_upstream(xpon);
 		if (ret)
 			dev_warn_ratelimited(
@@ -1335,12 +1719,19 @@ void airoha_xpon_gpon_advance(struct airoha_xpon *xpon, u32 phy_events,
 				                          AIROHA_GPON_O3);
 		}
 
-		/* Popup puts the ONU in O6 briefly; return to O5 once the OLT quiets. */
+		/* Vendor TO2: O6 that never resumes returns to O1. */
 		if (xpon->onu_state == AIROHA_GPON_O6 &&
 		    time_after(jiffies,
 		               xpon->gpon.o6_since +
-		                       msecs_to_jiffies(AIROHA_GPON_O6_RECOVERY_MS)))
-			airoha_xpon_set_onu_state(xpon, AIROHA_GPON_O5);
+		                       msecs_to_jiffies(
+		                               AIROHA_GPON_TO2_TIMEOUT_MS))) {
+			dev_warn_ratelimited(
+				xpon->dev,
+				"GPON TO2 expired in O6; restarting activation\n");
+			airoha_xpon_gpon_restart_mac(xpon, "TO2");
+			*delay = msecs_to_jiffies(AIROHA_XPON_RETRAIN_RETRY_MS);
+			return;
+		}
 		return;
 	}
 
