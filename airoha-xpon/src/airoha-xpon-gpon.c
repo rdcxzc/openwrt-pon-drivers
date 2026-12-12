@@ -11,6 +11,7 @@
  */
 
 #include <airoha-pon-frontend.h>
+#include <linux/airoha-eth.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
@@ -24,6 +25,7 @@
 #include <linux/unaligned.h>
 
 #include "airoha-xpon-gpon.h"
+#include "airoha-xpon-omci.h"
 #include "airoha-xpon-private.h"
 
 /* GPON MAC register offsets within the "gpon" resource window. */
@@ -1269,7 +1271,8 @@ irqreturn_t airoha_xpon_gpon_irq(struct airoha_xpon *xpon)
 		dev_warn_ratelimited(
 			xpon->dev,
 			"GPON MAC error: int=0x%08x hec1=%u hec2=%u hecuc=%u\n",
-			events & AIROHA_GPON_INT_ERROR_MASK, hec1, hec2, hecuc);
+			(unsigned int)(events & AIROHA_GPON_INT_ERROR_MASK),
+			hec1, hec2, hecuc);
 	}
 
 	if (events & AIROHA_GPON_INT_PLOAMD_RECV)
@@ -1414,7 +1417,7 @@ int airoha_xpon_gpon_start_rx(struct airoha_xpon *xpon)
 	dev_info(xpon->dev,
 	         "GPON RX started, irq=%d, ONU-ID=%u (%s), MAC O%u\n",
 	         xpon->mac_irq,
-	         FIELD_GET(AIROHA_GPON_ONU_ID_MASK, onu_id),
+	         (unsigned int)FIELD_GET(AIROHA_GPON_ONU_ID_MASK, onu_id),
 	         onu_id & AIROHA_GPON_ONU_ID_VALID ? "valid" : "invalid",
 	         (unsigned int)xpon->onu_state);
 	return 0;
