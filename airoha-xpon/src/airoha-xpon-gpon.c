@@ -134,6 +134,7 @@
 
 #define AIROHA_GPON_TO1_TIMEOUT_MS 10000
 #define AIROHA_GPON_TO2_TIMEOUT_MS 10000
+#define AIROHA_GPON_O2_RECOVERY_MS 15000
 
 static char *ploam_password;
 module_param(ploam_password, charp, 0400);
@@ -1064,6 +1065,7 @@ static void airoha_xpon_gpon_handle_ploamd(struct airoha_xpon *xpon,
 	}
 
 	xpon->gpon.ploamd_count++;
+	xpon->gpon.last_ploam_jiffies = jiffies;
 	WRITE_ONCE(xpon->stats.mib_total[AIROHA_XPON_MIB_PLOAMD_RX],
 	           xpon->gpon.ploamd_count);
 	if (ret)
@@ -1462,6 +1464,7 @@ static int airoha_xpon_gpon_start_control(struct airoha_xpon *xpon)
 	                        xpon->gpon.response_time);
 	xpon->gpon.ploamd_count = 0;
 	xpon->gpon.ploamu_count = 0;
+	xpon->gpon.last_ploam_jiffies = 0;
 	xpon->gpon.ploamd_rejected = 0;
 	xpon->gpon.registration_count = 0;
 	xpon->gpon.deactivate_count = 0;
@@ -1679,84 +1682,101 @@ void airoha_xpon_gpon_advance(struct airoha_xpon *xpon, u32 phy_events,
 		return;
 	}
 
-	if (sync_state == AIROHA_XGPON_PHY_RX_SYNC_IN) {
-		xpon->no_sync_since = 0;
-		xpon->stats.no_ready_recovery_count = 0;
-		if (!xpon->mac_initialized) {
-			ret = airoha_xpon_gpon_start_control(xpon);
-			if (ret) {
-				xpon->last_start_error = ret;
-				xpon->lifecycle = AIROHA_XPON_ERROR;
-				*delay = msecs_to_jiffies(
-					AIROHA_XPON_RETRAIN_RETRY_MS);
-				return;
-			}
-		}
-
-		/* Vendor TO1: O3/O4 must finish activation within 10 seconds. */
-		if ((xpon->onu_state == AIROHA_GPON_O3 ||
-		     xpon->onu_state == AIROHA_GPON_O4) &&
-		    time_after(jiffies, xpon->gpon.state_since +
-		                                msecs_to_jiffies(
-		                                        AIROHA_GPON_TO1_TIMEOUT_MS))) {
-			dev_warn_ratelimited(
-				xpon->dev,
-				"GPON TO1 expired in O%u; restarting activation\n",
-				(unsigned int)xpon->onu_state);
-			airoha_xpon_gpon_restart_mac(xpon, "TO1");
+	/*
+	 * GPON GTC delineation runs in the MAC, not in the digital PHY.
+	 * Release the MAC immediately instead of waiting for the PHY sync
+	 * status register, which does not gate GPON activation.
+	 */
+	if (!xpon->mac_initialized) {
+		ret = airoha_xpon_gpon_start_control(xpon);
+		if (ret) {
+			xpon->last_start_error = ret;
+			xpon->lifecycle = AIROHA_XPON_ERROR;
 			*delay = msecs_to_jiffies(AIROHA_XPON_RETRAIN_RETRY_MS);
 			return;
 		}
-
-		ret = airoha_xpon_gpon_try_arm_upstream(xpon);
-		if (ret)
-			dev_warn_ratelimited(
-				xpon->dev,
-				"failed to open GPON upstream gate: %d\n", ret);
-
-		/* The hardware sends SN_ONU; software only advances O2 -> O3. */
-		if (xpon->gpon.sn_request_pending) {
-			xpon->gpon.sn_request_pending = false;
-			if (xpon->onu_state == AIROHA_GPON_O2)
-				airoha_xpon_set_onu_state(xpon,
-				                          AIROHA_GPON_O3);
-		}
-
-		/* Vendor TO2: O6 that never resumes returns to O1. */
-		if (xpon->onu_state == AIROHA_GPON_O6 &&
-		    time_after(jiffies,
-		               xpon->gpon.o6_since +
-		                       msecs_to_jiffies(
-		                               AIROHA_GPON_TO2_TIMEOUT_MS))) {
-			dev_warn_ratelimited(
-				xpon->dev,
-				"GPON TO2 expired in O6; restarting activation\n");
-			airoha_xpon_gpon_restart_mac(xpon, "TO2");
-			*delay = msecs_to_jiffies(AIROHA_XPON_RETRAIN_RETRY_MS);
-			return;
-		}
-		return;
 	}
 
-	if (xpon->mac_initialized) {
-		unsigned long deadline;
-
-		if (!xpon->no_sync_since)
-			xpon->no_sync_since = jiffies;
-		deadline = xpon->no_sync_since +
-		           msecs_to_jiffies(AIROHA_XPON_SYNC_LOSS_CONFIRM_MS);
-		if (time_before(jiffies, deadline)) {
-			if (time_before(deadline, jiffies + *delay))
-				*delay = deadline - jiffies;
-			return;
-		}
-		dev_warn_ratelimited(
-			xpon->dev,
-			"GPON GTC sync lost; resetting MAC epoch while retaining PHY RX\n");
+	/* A real loss-of-frame event resets the MAC epoch. */
+	if ((phy_events & AIROHA_XGPON_PHY_INT_RX_LOF) &&
+	    (xpon->onu_state == AIROHA_GPON_O4 ||
+	     xpon->onu_state == AIROHA_GPON_O5)) {
+		dev_warn_ratelimited(xpon->dev,
+		                     "GPON PHY LOF in O%u; resetting MAC epoch\n",
+		                     (unsigned int)xpon->onu_state);
 		airoha_xpon_gpon_restart_mac(xpon, "PHY LOF");
 		*delay = msecs_to_jiffies(AIROHA_XPON_LINK_POLL_MS);
 		return;
 	}
 
-	airoha_xpon_gpon_recover_no_sync(xpon, delay);
+	/* Vendor TO1: O3/O4 must finish activation within 10 seconds. */
+	if ((xpon->onu_state == AIROHA_GPON_O3 ||
+	     xpon->onu_state == AIROHA_GPON_O4) &&
+	    time_after(jiffies, xpon->gpon.state_since +
+	                                msecs_to_jiffies(
+	                                        AIROHA_GPON_TO1_TIMEOUT_MS))) {
+		dev_warn_ratelimited(
+			xpon->dev,
+			"GPON TO1 expired in O%u; restarting activation\n",
+			(unsigned int)xpon->onu_state);
+		airoha_xpon_gpon_restart_mac(xpon, "TO1");
+		*delay = msecs_to_jiffies(AIROHA_XPON_RETRAIN_RETRY_MS);
+		return;
+	}
+
+	/* Vendor TO2: O6 that never resumes returns to O1. */
+	if (xpon->onu_state == AIROHA_GPON_O6 &&
+	    time_after(jiffies, xpon->gpon.o6_since +
+	                                msecs_to_jiffies(
+	                                        AIROHA_GPON_TO2_TIMEOUT_MS))) {
+		dev_warn_ratelimited(
+			xpon->dev,
+			"GPON TO2 expired in O6; restarting activation\n");
+		airoha_xpon_gpon_restart_mac(xpon, "TO2");
+		*delay = msecs_to_jiffies(AIROHA_XPON_RETRAIN_RETRY_MS);
+		return;
+	}
+
+	/* The hardware sends SN_ONU; software only advances O2 -> O3. */
+	if (xpon->gpon.sn_request_pending) {
+		xpon->gpon.sn_request_pending = false;
+		if (xpon->onu_state == AIROHA_GPON_O2)
+			airoha_xpon_set_onu_state(xpon, AIROHA_GPON_O3);
+	}
+
+	ret = airoha_xpon_gpon_try_arm_upstream(xpon);
+	if (ret)
+		dev_warn_ratelimited(xpon->dev,
+		                     "failed to open GPON upstream gate: %d\n",
+		                     ret);
+
+	if (sync_state == AIROHA_XGPON_PHY_RX_SYNC_IN) {
+		xpon->no_sync_since = 0;
+		xpon->stats.no_ready_recovery_count = 0;
+		return;
+	}
+
+	/*
+	 * DBG_RX_SYNC_ST is not a useful GPON activation gate. If the ONU
+	 * stays in O2 with no PLOAM activity, retry the PMA after a long
+	 * grace period; O3/O4 stalls are covered by TO1 and O5 by PHY LOF.
+	 */
+	if (xpon->onu_state == AIROHA_GPON_O2) {
+		unsigned long activity = xpon->gpon.state_since;
+
+		if (xpon->gpon.last_ploam_jiffies &&
+		    time_after(xpon->gpon.last_ploam_jiffies, activity))
+			activity = xpon->gpon.last_ploam_jiffies;
+		if (time_after(
+			    jiffies,
+			    activity +
+				    msecs_to_jiffies(
+					    AIROHA_GPON_O2_RECOVERY_MS))) {
+			xpon->no_sync_since =
+				jiffies - msecs_to_jiffies(
+						  AIROHA_XPON_NO_SYNC_RECOVERY_MS +
+						  1);
+			airoha_xpon_gpon_recover_no_sync(xpon, delay);
+		}
+	}
 }

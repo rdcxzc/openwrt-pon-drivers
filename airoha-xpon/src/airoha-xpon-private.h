@@ -221,6 +221,7 @@ struct airoha_xpon_gpon_state {
 	u8 o5_t3_preamble;
 	unsigned long o6_since;
 	unsigned long state_since;
+	unsigned long last_ploam_jiffies;
 	unsigned int ploamd_count;
 	unsigned int ploamu_count;
 	unsigned int ploamd_rejected;
